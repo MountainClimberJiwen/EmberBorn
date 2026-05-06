@@ -1,0 +1,507 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OpenVoice WS Test</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f6f7f9;
+      --panel: #ffffff;
+      --text: #15171a;
+      --muted: #667085;
+      --border: #d9dee7;
+      --primary: #1463ff;
+      --primary-pressed: #0d4ed0;
+      --danger-bg: #fff1f0;
+      --danger-border: #ffb8b0;
+      --danger-text: #a5281c;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      letter-spacing: 0;
+    }
+
+    main {
+      width: min(680px, calc(100vw - 32px));
+      margin: 0 auto;
+      padding: 48px 0;
+    }
+
+    h1 {
+      margin: 0 0 24px;
+      font-size: 28px;
+      line-height: 1.2;
+      font-weight: 700;
+    }
+
+    .surface {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 24px;
+      box-shadow: 0 12px 32px rgba(21, 23, 26, 0.08);
+    }
+
+    .actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+
+    button {
+      min-height: 52px;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      font-size: 17px;
+      font-weight: 650;
+      line-height: 1;
+      cursor: pointer;
+    }
+
+    button:focus-visible {
+      outline: 3px solid rgba(20, 99, 255, 0.25);
+      outline-offset: 2px;
+    }
+
+    button:disabled {
+      cursor: not-allowed;
+      opacity: 0.52;
+    }
+
+    .primary {
+      background: var(--primary);
+      color: #fff;
+    }
+
+    .primary:active:not(:disabled) {
+      background: var(--primary-pressed);
+    }
+
+    .secondary {
+      background: #fff;
+      border-color: var(--border);
+      color: var(--text);
+    }
+
+    .status {
+      margin-top: 18px;
+      color: var(--muted);
+      font-size: 15px;
+      line-height: 1.5;
+      min-height: 24px;
+    }
+
+    .error {
+      display: none;
+      margin-top: 16px;
+      padding: 12px 14px;
+      border: 1px solid var(--danger-border);
+      border-radius: 8px;
+      background: var(--danger-bg);
+      color: var(--danger-text);
+      font-size: 14px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .error.visible {
+      display: block;
+    }
+
+    .reply {
+      display: none;
+      margin-top: 20px;
+      border-top: 1px solid var(--border);
+      padding-top: 18px;
+    }
+
+    .reply.visible {
+      display: block;
+    }
+
+    .reply-text {
+      margin: 0 0 14px;
+      font-size: 18px;
+      line-height: 1.6;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    audio {
+      width: 100%;
+      display: block;
+    }
+
+    @media (max-width: 520px) {
+      main {
+        width: min(100vw - 24px, 680px);
+        padding: 28px 0;
+      }
+
+      .surface {
+        padding: 18px;
+      }
+
+      .actions {
+        grid-template-columns: 1fr;
+      }
+
+      button {
+        min-height: 50px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>OpenVoice</h1>
+    <section class="surface" aria-label="OpenVoice 录音发送">
+      <div class="actions">
+        <button id="recordBtn" class="secondary" type="button">开始录音</button>
+        <button id="sendBtn" class="primary" type="button" disabled>发送</button>
+      </div>
+
+      <div id="status" class="status" role="status">准备录音</div>
+      <div id="errorBox" class="error" role="alert"></div>
+
+      <div id="reply" class="reply">
+        <p id="replyText" class="reply-text"></p>
+        <audio id="replyAudio" controls></audio>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let ws = null;
+    let recorder = null;
+    let micStream = null;
+    let chunks = [];
+    let recMime = 'audio/webm';
+    let recordedB64 = '';
+    let recordedFormat = 'webm';
+    let returnedAudio = [];
+    let playbackQueue = [];
+    let playbackActive = false;
+    let activeAudio = null;
+    let activeAudioUrl = '';
+    let requestDone = false;
+
+    const recordBtn = document.getElementById('recordBtn');
+    const sendBtn = document.getElementById('sendBtn');
+    const statusEl = document.getElementById('status');
+    const errorBox = document.getElementById('errorBox');
+    const reply = document.getElementById('reply');
+    const replyText = document.getElementById('replyText');
+    const replyAudio = document.getElementById('replyAudio');
+
+    function bridgeUrl() {
+      const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
+      if (window.location.pathname.startsWith('/openvoice/')) {
+        return `${proto}://${window.location.host}/openvoice/ws/udp-mic`;
+      }
+      return `${proto}://${window.location.hostname}:8011/ws/udp-mic`;
+    }
+
+    function canRecord() {
+      return Boolean(window.isSecureContext && navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
+    }
+
+    function setStatus(text) {
+      statusEl.textContent = text;
+    }
+
+    function showError(error) {
+      const message = error && error.message ? error.message : String(error || '未知错误');
+      errorBox.textContent = message;
+      errorBox.classList.add('visible');
+      setStatus('出现错误');
+    }
+
+    function clearError() {
+      errorBox.textContent = '';
+      errorBox.classList.remove('visible');
+    }
+
+    function resetReply() {
+      resetPlayback();
+      returnedAudio = [];
+      replyText.textContent = '';
+      const oldUrl = replyAudio.dataset.url;
+      replyAudio.removeAttribute('src');
+      delete replyAudio.dataset.url;
+      replyAudio.load();
+      if (oldUrl) URL.revokeObjectURL(oldUrl);
+      reply.classList.remove('visible');
+    }
+
+    function pickRecorderOptions() {
+      const candidates = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/ogg;codecs=opus',
+        'audio/mp4',
+        'audio/aac',
+      ];
+      for (const mimeType of candidates) {
+        if (MediaRecorder.isTypeSupported(mimeType)) return { mimeType };
+      }
+      return {};
+    }
+
+    function formatFromMime(mime, fallback = 'webm') {
+      const value = String(mime || '').toLowerCase();
+      if (value.includes('webm')) return 'webm';
+      if (value.includes('ogg') || value.includes('opus')) return 'ogg';
+      if (value.includes('mp4')) return 'mp4';
+      if (value.includes('mpeg') || value.includes('mp3')) return 'mp3';
+      if (value.includes('wav') || value.includes('wave')) return 'wav';
+      if (value.includes('aac')) return 'aac';
+      return fallback;
+    }
+
+    function blobToBase64(blob) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('读取录音失败'));
+        reader.onload = () => {
+          const dataUrl = String(reader.result || '');
+          resolve(dataUrl.split(',')[1] || '');
+        };
+        reader.readAsDataURL(blob);
+      });
+    }
+
+    function b64ToBytes(b64) {
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+
+    function updateReplyAudio() {
+      if (!returnedAudio.length) return;
+      const blob = new Blob(returnedAudio, { type: 'audio/mpeg' });
+      const url = URL.createObjectURL(blob);
+      const oldUrl = replyAudio.dataset.url;
+      replyAudio.src = url;
+      replyAudio.dataset.url = url;
+      replyAudio.load();
+      if (oldUrl) URL.revokeObjectURL(oldUrl);
+      reply.classList.add('visible');
+    }
+
+    function resetPlayback() {
+      playbackQueue = [];
+      playbackActive = false;
+      if (activeAudio) {
+        activeAudio.onended = null;
+        activeAudio.onerror = null;
+        activeAudio.pause();
+        activeAudio.removeAttribute('src');
+        activeAudio.load();
+        activeAudio = null;
+      }
+      if (activeAudioUrl) {
+        URL.revokeObjectURL(activeAudioUrl);
+        activeAudioUrl = '';
+      }
+    }
+
+    function enqueuePlayback(bytes) {
+      playbackQueue.push(bytes);
+      playNextQueued();
+    }
+
+    function finishQueuedAudio(audio, url) {
+      if (activeAudio === audio) activeAudio = null;
+      if (activeAudioUrl === url) activeAudioUrl = '';
+      URL.revokeObjectURL(url);
+      playbackActive = false;
+      playNextQueued();
+    }
+
+    function playNextQueued() {
+      if (playbackActive || !playbackQueue.length) return;
+      playbackActive = true;
+      const bytes = playbackQueue.shift();
+      const url = URL.createObjectURL(new Blob([bytes], { type: 'audio/mpeg' }));
+      const audio = new Audio(url);
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        finishQueuedAudio(audio, url);
+      };
+      activeAudio = audio;
+      activeAudioUrl = url;
+      audio.onended = finish;
+      audio.onerror = finish;
+      audio.play().catch(() => {
+        finish();
+        updateReplyAudio();
+      });
+    }
+
+    async function startRecording() {
+      clearError();
+      resetReply();
+      recordedB64 = '';
+      sendBtn.disabled = true;
+      try {
+        if (!canRecord()) {
+          throw new Error('当前浏览器不能录音。请使用 HTTPS 页面，或在 localhost/127.0.0.1 打开。');
+        }
+        micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const options = pickRecorderOptions();
+        recorder = new MediaRecorder(micStream, options);
+        recMime = recorder.mimeType || options.mimeType || 'audio/webm';
+        chunks = [];
+        recorder.ondataavailable = (event) => {
+          if (event.data && event.data.size > 0) chunks.push(event.data);
+        };
+        recorder.onstop = finishRecording;
+        recorder.start();
+        recordBtn.textContent = '停止录音';
+        setStatus('正在录音');
+      } catch (error) {
+        stopMic();
+        showError(error);
+      }
+    }
+
+    async function finishRecording() {
+      try {
+        stopMic();
+        const blob = new Blob(chunks, { type: recMime });
+        if (!blob.size) throw new Error('没有录到声音，请重新录音。');
+        recordedB64 = await blobToBase64(blob);
+        recordedFormat = formatFromMime(blob.type || recMime);
+        recordBtn.textContent = '重新录音';
+        sendBtn.disabled = false;
+        setStatus('录音已准备好');
+      } catch (error) {
+        showError(error);
+      }
+    }
+
+    function stopRecording() {
+      if (recorder && recorder.state === 'recording') {
+        recorder.stop();
+        setStatus('正在保存录音');
+      }
+    }
+
+    function stopMic() {
+      if (micStream) {
+        micStream.getTracks().forEach((track) => track.stop());
+        micStream = null;
+      }
+    }
+
+    function recordAction() {
+      if (recorder && recorder.state === 'recording') {
+        stopRecording();
+        return;
+      }
+      startRecording();
+    }
+
+    async function sendRecording() {
+      clearError();
+      resetReply();
+      if (!recordedB64) {
+        showError(new Error('请先录音。'));
+        return;
+      }
+
+      const payload = {
+        input_audio_b64: recordedB64,
+        input_audio_format: recordedFormat,
+        frame_ms: 30,
+        speed: 4.0,
+        tail_silence_ms: 900,
+        listen_seconds: 180,
+        idle_timeout: 20,
+        merge_segments: 1,
+      };
+
+      sendBtn.disabled = true;
+      recordBtn.disabled = true;
+      requestDone = false;
+      setStatus('正在发送');
+
+      try {
+        if (ws && ws.readyState === WebSocket.OPEN) ws.close();
+        ws = new WebSocket(bridgeUrl());
+        ws.onopen = () => {
+          ws.send(JSON.stringify(payload));
+          setStatus('正在处理');
+        };
+        ws.onmessage = handleMessage;
+        ws.onerror = () => showError(new Error('连接失败，请稍后重试。'));
+        ws.onclose = () => {
+          if (!requestDone && !errorBox.classList.contains('visible')) {
+            showError(new Error('连接已断开。'));
+          }
+          recordBtn.disabled = false;
+          sendBtn.disabled = !recordedB64;
+        };
+      } catch (error) {
+        recordBtn.disabled = false;
+        sendBtn.disabled = false;
+        showError(error);
+      }
+    }
+
+    function handleMessage(event) {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.type === 'bridge.decoded') {
+          setStatus('正在识别');
+        } else if (msg.type === 'bridge.done' || msg.type === 'tts.start') {
+          setStatus('正在生成回复');
+        } else if (msg.type === 'text.delta') {
+          reply.classList.add('visible');
+          replyText.textContent += msg.text || '';
+        } else if (msg.type === 'text.done') {
+          if (msg.text) replyText.textContent = msg.text;
+        } else if (msg.type === 'audio.segment' || msg.type === 'audio.chunk') {
+          const bytes = b64ToBytes(msg.data || '');
+          returnedAudio.push(bytes);
+          updateReplyAudio();
+          enqueuePlayback(bytes);
+        } else if (msg.type === 'error') {
+          showError(new Error(msg.message || '服务返回错误。'));
+        } else if (msg.type === 'done') {
+          requestDone = true;
+          setStatus(returnedAudio.length ? '完成' : '没有收到返回音频');
+          recordBtn.disabled = false;
+          sendBtn.disabled = false;
+        }
+      } catch (error) {
+        showError(error);
+      }
+    }
+
+    recordBtn.addEventListener('click', recordAction);
+    sendBtn.addEventListener('click', sendRecording);
+
+    if (!canRecord()) {
+      showError(new Error('当前浏览器不能录音。请使用 HTTPS 页面，或在 localhost/127.0.0.1 打开。'));
+      recordBtn.disabled = true;
+    }
+  </script>
+</body>
+</html>

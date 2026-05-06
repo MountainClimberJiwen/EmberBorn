@@ -1,0 +1,61 @@
+# Secrets and local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# Python/runtime
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# Generated media and runtime state
+output/
+outputs/
+outputs_v2/
+processed/
+trash/
+*.wav
+*.mp3
+*.m4a
+*.aac
+*.aiff
+*.flac
+*.ogg
+*.webm
+*.sqlite
+*.sqlite3
+*.db
+*.log
+
+# Model/checkpoint/cache artifacts
+.cache/
+checkpoints/
+checkpoints_v2/
+*.ckpt
+*.pth
+*.pt
+*.onnx
+*.safetensors
+*.zip
+
+# External/local tooling intentionally kept out of the public repo
+OpenVoice/
+external/
+volcengine-tts-demo/
+volcengine-stt-demo/
+
+# Editor, OS, and automation metadata
+.DS_Store
+.idea/
+.vscode/
+.harness/
