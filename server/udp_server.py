@@ -8,6 +8,7 @@ import wave
 from pathlib import Path
 import audioop
 import os
+import secrets
 
 import sys
 
@@ -28,6 +29,30 @@ def _load_env_file(path: Path) -> None:
 
 
 _load_env_file(ROOT / ".env")
+
+
+# ===================== 结构化日志 =====================
+_SESSION_MAP: dict[str, str] = {}
+
+
+def _addr_str(addr) -> str:
+    if isinstance(addr, tuple):
+        return f"{addr[0]}:{addr[1]}"
+    return str(addr)
+
+
+def _session_id(addr) -> str:
+    key = str(addr)
+    if key not in _SESSION_MAP:
+        _SESSION_MAP[key] = secrets.token_hex(2)
+    return _SESSION_MAP[key]
+
+
+def _log(addr, stage: str, msg: str) -> None:
+    ts = time.strftime("%H:%M:%S", time.localtime())
+    sid = _session_id(addr)
+    addr_s = _addr_str(addr)
+    print(f"[{ts}] [{sid} {addr_s}] [{stage}] {msg}")
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -150,20 +175,18 @@ class EnergyVAD:
 if webrtcvad is not None:
     vad = webrtcvad.Vad()
     vad.set_mode(VAD_MODE)
-    print("VAD backend: webrtcvad")
+    print("[BOOT] VAD backend: webrtcvad")
 else:
     vad = EnergyVAD(threshold=ENERGY_THRESHOLD)
-    print("VAD backend: energy fallback (install webrtcvad for better quality)")
+    print("[BOOT] VAD backend: energy fallback (install webrtcvad for better quality)")
 
 # UDP 服务
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sock.bind(("0.0.0.0", UDP_PORT))
 sock.settimeout(0.1)
-print(f"UDP 语音服务启动：{UDP_PORT}")
-print(f"TTS method: {TTS_METHOD}")
-print(f"HF cache: HF_HOME={os.environ.get('HF_HOME')}")
-print(f"HF cache: HUGGINGFACE_HUB_CACHE={os.environ.get('HUGGINGFACE_HUB_CACHE')}")
-print(f"HF cache: HF_HUB_OFFLINE={os.environ.get('HF_HUB_OFFLINE')}")
+print(f"[BOOT] UDP server listening on :{UDP_PORT}")
+print(f"[BOOT] TTS method={TTS_METHOD}  ref={TTS_REFERENCE}")
+print(f"[BOOT] LLM enabled={ENABLE_LLM_REPLY}  TTS enabled={ENABLE_TTS_REPLY}")
 
 # 客户端缓存
 client_state = {}
@@ -205,7 +228,7 @@ def llm_reply(text: str) -> str:
         )
         with urllib.request.urlopen(req, timeout=60) as resp:
             ret = json.loads(resp.read().decode("utf-8"))
-        print(f"[LLM] doubao failed, fallback ollama: {e}")
+        _log("server", "LLM", f"fallback_ollama | reason={e}")
         return (((ret.get("message") or {}).get("content")) or "").strip()
 
 
@@ -223,7 +246,7 @@ def llm_reply_stream(text: str):
         # Fallback to non-stream completion when stream endpoint fails.
         reply = llm_reply(text)
         if reply:
-            print(f"[LLM] stream unavailable, fallback non-stream: {e}")
+            _log("server", "LLM", f"fallback_nonstream | reason={e}")
             yield reply
 
 
@@ -277,7 +300,7 @@ def prewarm_tts_on_startup() -> tuple[bool, str | None]:
         fallback = (TTS_FALLBACK_METHOD or "").strip().lower()
         current = (TTS_METHOD or "").strip().lower()
         if fallback and fallback != current:
-            print(f"TTS prewarm: fallback from {TTS_METHOD} to {fallback} ({msg})")
+            print(f"[BOOT] TTS prewarm: fallback from {TTS_METHOD} to {fallback} | reason={msg}")
             TTS_PROVIDER = create_tts_provider(
                 method=fallback,
                 reference=TTS_REFERENCE,
@@ -367,14 +390,15 @@ def send_audio_udp(addr, audio_bytes: bytes) -> float | None:
 # ==========================================
 # ========== 你本地的 STT 脚本函数 ==========
 # ==========================================
-def local_stt_script(audio_data):
+def local_stt_script(audio_data, addr):
     """
     这里放你原本的 STT Python 脚本逻辑！
     输入：完整的一段语音 bytes (PCM 16k 16bit 单声道)
     输出：识别文本
     """
-    print("【STT 脚本运行中...】")
+    _log(addr, "STT", f"start | audio={len(audio_data)}b")
     if not audio_data or len(audio_data) < MIN_UTTER_BYTES:
+        _log(addr, "STT", f"skip | too_short={len(audio_data)}b < min={MIN_UTTER_BYTES}b")
         return {"text": "", "metrics": {"error": "empty_audio"}}
 
     # PCM16LE(16k mono) bytes -> temp wav, then call local whisper
@@ -422,8 +446,7 @@ def local_stt_script(audio_data):
                 "fast": STT_FAST,
             },
         }
-        print(f"【STT 结果】：{text}")
-        print(f"【STT Metrics】：{json.dumps(result['metrics'], ensure_ascii=False)}")
+        _log(addr, "STT", f"done | text=\"{text}\" | latency={avg_ms:.0f}ms | rtf={rtf:.2f}")
         return result
     finally:
         try:
@@ -436,11 +459,10 @@ def local_stt_script(audio_data):
 def process_stt_async(audio_bytes, addr):
     try:
         t_e2e_start = time.perf_counter()
-        print(f"\n[{addr}] 语音结束，送入本地 STT...")
+        _log(addr, "PIPE", f"utterance_ready | audio={len(audio_bytes)}b")
         t_stt_start = time.perf_counter()
-        stt_result = local_stt_script(audio_bytes)
+        stt_result = local_stt_script(audio_bytes, addr)
         t_stt_end = time.perf_counter()
-        print(f"[{addr}] STT 完成：{json.dumps(stt_result, ensure_ascii=False)}")
         stt_text = (stt_result.get("text") or "").strip()
         llm_s = 0.0
         llm_ttft_s = None
@@ -453,140 +475,130 @@ def process_stt_async(audio_bytes, addr):
             first_ms = stt_metrics.get("latency_ms_first")
             if isinstance(first_ms, (int, float)) and first_ms >= 0:
                 stt_first_chunk_s = float(first_ms) / 1000.0
-        if ENABLE_LLM_REPLY and stt_text:
-            try:
-                tts_enabled_for_this_round = ENABLE_TTS_REPLY and TTS_READY
-                if ENABLE_TTS_REPLY and not TTS_READY:
-                    print(f"[{addr}] TTS 不可用（启动预热失败），仅文本回传: {TTS_PREWARM_ERROR}")
-                t_llm_start = time.perf_counter()
-                full_reply = ""
-                buf = ""
-                sentence_cnt = 0
-                tts_pending_segments = []
-                tts_pending_chars = 0
 
-                def send_tts_segment(merged: str) -> None:
-                    nonlocal sentence_cnt, tts_s, udp_send_s, first_audio_chunk_s
-                    merged = (merged or "").strip()
-                    if not merged:
-                        return
-                    sentence_cnt += 1
-                    t_tts_seg_start = time.perf_counter()
-                    try:
-                        mp3 = tts_synthesize_sentence_mp3(merged)
-                    except Exception as tts_err:
-                        raise RuntimeError(f"tts_stream_error: {tts_err}") from tts_err
-                    t_tts_seg_end = time.perf_counter()
-                    tts_s += (t_tts_seg_end - t_tts_seg_start)
-                    if mp3:
-                        t_udp_seg_start = time.perf_counter()
-                        first_sent_at = send_audio_udp(addr, mp3)
-                        t_udp_seg_end = time.perf_counter()
-                        udp_send_s += (t_udp_seg_end - t_udp_seg_start)
-                        if first_audio_chunk_s is None and first_sent_at is not None:
-                            first_audio_chunk_s = first_sent_at - t_e2e_start
+        if not ENABLE_LLM_REPLY or not stt_text:
+            e2e_s = time.perf_counter() - t_e2e_start
+            _log(addr, "DONE", f"no_llm | stt={t_stt_end-t_stt_start:.2f}s | e2e={e2e_s:.2f}s")
+            return
 
-                # mark stream start
-                sock.sendto(b"JSON:" + b'{"type":"llm.stream.start"}', addr)
-                if tts_enabled_for_this_round:
-                    sock.sendto(b"JSON:" + b'{"type":"tts.stream.start","format":"mp3"}', addr)
+        try:
+            tts_enabled_for_this_round = ENABLE_TTS_REPLY and TTS_READY
+            if ENABLE_TTS_REPLY and not TTS_READY:
+                _log(addr, "WARN", f"tts_prewarm_failed | text_only | reason={TTS_PREWARM_ERROR}")
 
-                for delta in llm_reply_stream(stt_text):
-                    if llm_ttft_s is None:
-                        llm_ttft_s = time.perf_counter() - t_llm_start
-                    full_reply += delta
-                    buf += delta
-                    # send text delta to client
-                    sock.sendto(
-                        b"JSON:" + json.dumps({"type": "llm.delta", "text": delta}, ensure_ascii=False).encode("utf-8"),
-                        addr,
-                    )
-                    force_len = TTS_FIRST_FORCE_LEN if sentence_cnt == 0 and not tts_pending_segments else TTS_FORCE_LEN
-                    completed, tail = pop_ready_chunks(buf, force_len=force_len)
-                    buf = tail
-                    for sentence in completed:
-                        if not tts_enabled_for_this_round:
-                            continue
-                        s = sentence.strip()
-                        if not s:
-                            continue
-                        tts_pending_segments.append(s)
-                        tts_pending_chars += len(s)
+            t_llm_start = time.perf_counter()
+            full_reply = ""
+            buf = ""
+            sentence_cnt = 0
+            tts_pending_segments = []
+            tts_pending_chars = 0
 
-                        # Keep first sentence responsive while preventing tiny fragments.
-                        should_flush = (
-                            len(tts_pending_segments) == 1
-                            or tts_pending_chars >= TTS_MIN_SEG_CHARS
-                            or s.endswith(("。", "！", "？", "!", "?", ";", "；"))
-                        )
-                        if not should_flush:
-                            continue
+            def send_tts_segment(merged: str) -> None:
+                nonlocal sentence_cnt, tts_s, udp_send_s, first_audio_chunk_s
+                merged = (merged or "").strip()
+                if not merged:
+                    return
+                sentence_cnt += 1
+                t_tts_seg_start = time.perf_counter()
+                try:
+                    mp3 = tts_synthesize_sentence_mp3(merged)
+                except Exception as tts_err:
+                    raise RuntimeError(f"tts_stream_error: {tts_err}") from tts_err
+                t_tts_seg_end = time.perf_counter()
+                tts_s += (t_tts_seg_end - t_tts_seg_start)
+                if mp3:
+                    t_udp_seg_start = time.perf_counter()
+                    first_sent_at = send_audio_udp(addr, mp3)
+                    t_udp_seg_end = time.perf_counter()
+                    udp_send_s += (t_udp_seg_end - t_udp_seg_start)
+                    if first_audio_chunk_s is None and first_sent_at is not None:
+                        first_audio_chunk_s = first_sent_at - t_e2e_start
+                        _log(addr, "UDP", f"audio_first_chunk | e2e={first_audio_chunk_s:.2f}s | size={len(mp3)}b")
 
-                        merged = "".join(tts_pending_segments).strip()
-                        tts_pending_segments = []
-                        tts_pending_chars = 0
-                        send_tts_segment(merged)
+            # mark stream start
+            sock.sendto(b"JSON:" + b'{"type":"llm.stream.start"}', addr)
+            if tts_enabled_for_this_round:
+                sock.sendto(b"JSON:" + b'{"type":"tts.stream.start","format":"mp3"}', addr)
 
-                # flush tail
-                tail = buf.strip()
-                if tail and tts_enabled_for_this_round:
-                    tts_pending_segments.append(tail)
-                    tts_pending_chars += len(tail)
-                if tts_enabled_for_this_round and tts_pending_segments:
-                    # Final merge flush (and optionally batch by segment count).
-                    while tts_pending_segments:
-                        batch = tts_pending_segments[:TTS_MERGE_SEGMENTS]
-                        tts_pending_segments = tts_pending_segments[TTS_MERGE_SEGMENTS:]
-                        merged_tail = "".join(batch).strip()
-                        if not merged_tail:
-                            continue
-                        send_tts_segment(merged_tail)
-
-                t_llm_end = time.perf_counter()
-                llm_s = (t_llm_end - t_llm_start)
-                print(f"[{addr}] LLM 回复：{full_reply}")
+            for delta in llm_reply_stream(stt_text):
+                if llm_ttft_s is None:
+                    llm_ttft_s = time.perf_counter() - t_llm_start
+                full_reply += delta
+                buf += delta
+                # send text delta to client
                 sock.sendto(
-                    b"JSON:" + json.dumps({"type": "llm.stream.done", "text": full_reply}, ensure_ascii=False).encode("utf-8"),
+                    b"JSON:" + json.dumps({"type": "llm.delta", "text": delta}, ensure_ascii=False).encode("utf-8"),
                     addr,
                 )
-                if tts_enabled_for_this_round:
-                    sock.sendto(
-                        b"JSON:" + json.dumps({"type": "tts.stream.done", "sentences": sentence_cnt}, ensure_ascii=False).encode("utf-8"),
-                        addr,
-                    )
-                    print(f"[{addr}] TTS 流式回传完成: sentences={sentence_cnt}\n")
-                else:
-                    print(f"[{addr}] 本轮仅文本回传（TTS 未启用）\n")
+                force_len = TTS_FIRST_FORCE_LEN if sentence_cnt == 0 and not tts_pending_segments else TTS_FORCE_LEN
+                completed, tail = pop_ready_chunks(buf, force_len=force_len)
+                buf = tail
+                for sentence in completed:
+                    if not tts_enabled_for_this_round:
+                        continue
+                    s = sentence.strip()
+                    if not s:
+                        continue
+                    tts_pending_segments.append(s)
+                    tts_pending_chars += len(s)
 
-            except Exception as e:
-                emsg = str(e)
-                if "tts_stream_error" in emsg:
-                    print(f"[{addr}] TTS 错误：{e}\n")
-                else:
-                    print(f"[{addr}] LLM 错误：{e}\n")
-        else:
-            print()
+                    # Keep first sentence responsive while preventing tiny fragments.
+                    should_flush = (
+                        len(tts_pending_segments) == 1
+                        or tts_pending_chars >= TTS_MIN_SEG_CHARS
+                        or s.endswith(("。", "！", "？", "!", "?", ";", "；"))
+                    )
+                    if not should_flush:
+                        continue
+
+                    merged = "".join(tts_pending_segments).strip()
+                    tts_pending_segments = []
+                    tts_pending_chars = 0
+                    send_tts_segment(merged)
+
+            # flush tail
+            tail = buf.strip()
+            if tail and tts_enabled_for_this_round:
+                tts_pending_segments.append(tail)
+                tts_pending_chars += len(tail)
+            if tts_enabled_for_this_round and tts_pending_segments:
+                # Final merge flush (and optionally batch by segment count).
+                while tts_pending_segments:
+                    batch = tts_pending_segments[:TTS_MERGE_SEGMENTS]
+                    tts_pending_segments = tts_pending_segments[TTS_MERGE_SEGMENTS:]
+                    merged_tail = "".join(batch).strip()
+                    if not merged_tail:
+                        continue
+                    send_tts_segment(merged_tail)
+
+            t_llm_end = time.perf_counter()
+            llm_s = (t_llm_end - t_llm_start)
+            sock.sendto(
+                b"JSON:" + json.dumps({"type": "llm.stream.done", "text": full_reply}, ensure_ascii=False).encode("utf-8"),
+                addr,
+            )
+            if tts_enabled_for_this_round:
+                sock.sendto(
+                    b"JSON:" + json.dumps({"type": "tts.stream.done", "sentences": sentence_cnt}, ensure_ascii=False).encode("utf-8"),
+                    addr,
+                )
+            _log(addr, "LLM", f"done | text=\"{full_reply}\" | ttft={llm_ttft_s:.2f}s | total={llm_s:.2f}s")
+        except Exception as e:
+            emsg = str(e)
+            if "tts_stream_error" in emsg:
+                _log(addr, "ERR", f"tts_failed | {e}")
+            else:
+                _log(addr, "ERR", f"llm_failed | {e}")
+
         t_e2e_end = time.perf_counter()
         stt_s = (t_stt_end - t_stt_start)
         if stt_first_chunk_s is None:
-            # Non-streaming STT fallback: first chunk equals final STT result availability.
             stt_first_chunk_s = stt_s
         e2e_s = (t_e2e_end - t_e2e_start)
-        first_audio_str = f"{first_audio_chunk_s:.2f}s" if first_audio_chunk_s is not None else "NA"
-        llm_ttft_str = f"{llm_ttft_s:.2f}s" if llm_ttft_s is not None else "NA"
-        print(
-            f"[{addr}] duration_s: "
-            f"stt={stt_s:.2f}s, "
-            f"stt_first_chunk={stt_first_chunk_s:.2f}s, "
-            f"llm={llm_s:.2f}s, "
-            f"llm_ttft={llm_ttft_str}, "
-            f"tts={tts_s:.2f}s, "
-            f"udp_send={udp_send_s:.2f}s, "
-            f"e2e={e2e_s:.2f}s, "
-            f"first_audio_chunk={first_audio_str}"
-        )
+        fa_str = f"{first_audio_chunk_s:.2f}s" if first_audio_chunk_s is not None else "NA"
+        _log(addr, "DONE", f"e2e={e2e_s:.2f}s | stt={stt_s:.2f}s | llm={llm_s:.2f}s(ttft={llm_ttft_s:.2f}s) | tts={tts_s:.2f}s | first_audio={fa_str}")
     except Exception as e:
-        print(f"STT 错误：{e}")
+        _log(addr, "ERR", f"pipeline_crash | {e}")
 
 
 # Startup prewarm runs once before accepting packets.
@@ -594,11 +606,11 @@ if ENABLE_TTS_REPLY:
     TTS_READY, prewarm_msg = prewarm_tts_on_startup()
     TTS_PREWARM_ERROR = None if TTS_READY else prewarm_msg
     if TTS_READY:
-        print(f"TTS prewarm: ready ({prewarm_msg})")
+        print(f"[BOOT] TTS prewarm: ready ({prewarm_msg})")
     else:
-        print(f"TTS prewarm: failed ({prewarm_msg})")
+        print(f"[BOOT] TTS prewarm: failed ({prewarm_msg})")
 else:
-    print("TTS prewarm: skipped (ENABLE_TTS_REPLY=False)")
+    print("[BOOT] TTS prewarm: skipped (ENABLE_TTS_REPLY=False)")
 
 
 # ==================== UDP 主循环（永不停止） ====================
@@ -620,7 +632,7 @@ while True:
             st["speaking"] = False
             st["silence_frames"] = 0
             st["pending_end_at"] = now
-            print(f"[{st.get('addr')}] endpoint by inactivity")
+            _log(st["addr"], "VAD", "inactivity_endpoint")
 
         pend = st.get("pending_end_at")
         if pend and not st.get("speaking", False) and (now - pend) >= MERGE_WINDOW_SEC:
@@ -629,14 +641,14 @@ while True:
             st["pending_end_at"] = None
             st["silence_frames"] = 0
             if len(full_audio) >= MIN_UTTER_BYTES:
-                print(f"[{st.get('addr')}] flush utterance: {len(full_audio)} bytes")
+                _log(st["addr"], "VAD", f"flush | audio={len(full_audio)}b")
                 threading.Thread(
                     target=process_stt_async,
                     args=(full_audio, st["addr"]),
                     daemon=True
                 ).start()
             else:
-                print(f"[{st.get('addr')}] drop short utterance: {len(full_audio)} bytes")
+                _log(st["addr"], "VAD", f"drop_short | audio={len(full_audio)}b < min={MIN_UTTER_BYTES}b")
 
     if data is None or addr is None:
         continue
@@ -679,7 +691,7 @@ while True:
                     st["silence_frames"] = 0
                     # Do not finalize immediately. Wait MERGE_WINDOW_MS for possible continuation.
                     st["pending_end_at"] = now
-                    print(f"[{addr}] endpoint detected, waiting merge window...")
+                    _log(addr, "VAD", f"silence_endpoint | buf={len(st['buf'])}b | wait_merge={MERGE_WINDOW_MS}ms")
 
     except Exception:
         continue
