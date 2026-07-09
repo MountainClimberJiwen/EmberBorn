@@ -58,7 +58,7 @@ Use external/Doubao providers when you do not want local OpenVoice dependencies.
 
 ## Author & Contact
 
-**MountainClimberJiwen** — 纪文
+**MountainClimberJiwen**
 
 - 📧 Email: ljwscu@gmail.com
 - 💬 WeChat: 扫码添加好友
